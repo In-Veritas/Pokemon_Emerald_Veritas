@@ -42,6 +42,18 @@ bool8 IsCalendarDateSet(void);
 void GetVirtualDate(u8 *month, u8 *day);
 u16 IsPlayerBirthdayToday(void);
 u16 PlayerBirthdayDaysAway(void);
+
+// Packed month/day values for the fixed events unlocked by the National Dex.
+enum
+{
+    DATE_LUVDISC_DAY = (2 << 8) | 14,
+    DATE_TRICK_DAY   = (4 << 8) | 1,
+    DATE_SPOOKY_DAY  = (10 << 8) | 31,
+    DATE_HOENN_DAY   = (11 << 8) | 21,
+    DATE_GIFT_DAY    = (12 << 8) | 25,
+};
+
+u16 GetUnlockedCalendarDate(void);
 u16 IsSpookyDayToday(void);
 u16 GetRandomSpookySpecies(void);
 u16 IsHoennDayToday(void);

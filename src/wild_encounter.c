@@ -784,6 +784,7 @@ static bool8 TryGenerateWildMon(const struct WildPokemonInfo *wildMonInfo, u8 ar
     u8 wildMonIndex = 0;
     u8 level;
     u32 roll;
+    u16 date;
 
     switch (area)
     {
@@ -828,10 +829,12 @@ static bool8 TryGenerateWildMon(const struct WildPokemonInfo *wildMonInfo, u8 ar
     if (gMapHeader.mapLayoutId != LAYOUT_BATTLE_FRONTIER_BATTLE_PIKE_ROOM_WILD_MONS && flags & WILD_CHECK_KEEN_EYE && !IsAbilityAllowingEncounter(level))
         return FALSE;
 
+    date = GetUnlockedCalendarDate();
+
     // Spooky Day (31/10): Mt. Pyre crawls with ghosts — half of all land
     // encounters become one of the visiting spirits, at the rolled level.
     if (area == WILD_AREA_LAND && gMapHeader.regionMapSectionId == MAPSEC_MT_PYRE
-     && IsSpookyDayToday() && (Random() & 1))
+     && date == DATE_SPOOKY_DAY && (Random() & 1))
     {
         CreateWildMon(GetRandomSpookySpecies(), level);
         return TRUE;
@@ -846,7 +849,7 @@ static bool8 TryGenerateWildMon(const struct WildPokemonInfo *wildMonInfo, u8 ar
     }
 
     // Trick Day (01/04): half of everything, everywhere, is secretly DITTO.
-    if (IsTrickDayToday() && (Random() & 1))
+    if (date == DATE_TRICK_DAY && (Random() & 1))
     {
         CreateWildMon(SPECIES_DITTO, level);
         return TRUE;
@@ -855,7 +858,7 @@ static bool8 TryGenerateWildMon(const struct WildPokemonInfo *wildMonInfo, u8 ar
     // Luvdisc Day (14/02): surfing on ocean routes is half LUVDISC,
     // and they all carry HEART SCALES (see the wild held item logic).
     if (area == WILD_AREA_WATER && gMapHeader.mapType == MAP_TYPE_OCEAN_ROUTE
-     && IsLuvdiscDayToday() && (Random() & 1))
+     && date == DATE_LUVDISC_DAY && (Random() & 1))
     {
         CreateWildMon(SPECIES_LUVDISC, level);
         return TRUE;
@@ -865,7 +868,7 @@ static bool8 TryGenerateWildMon(const struct WildPokemonInfo *wildMonInfo, u8 ar
     // land grass, water surf, and rock-smash encounters. Surf turns up cold-sea
     // dwellers (Lapras/Spheal/Shellder); land turns up the mountain crowd
     // (Swinub/Sneasel/Snorunt/Smoochum/Jynx); DELIBIRD roams both.
-    if (IsGiftDayToday() && (Random() & 1))
+    if (date == DATE_GIFT_DAY && (Random() & 1))
     {
         CreateWildMon(GetRandomGiftDaySpecies(area == WILD_AREA_WATER), level);
         return TRUE;

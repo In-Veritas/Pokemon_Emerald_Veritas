@@ -1498,6 +1498,7 @@ SlateportCity_EventScript_DeliveryOffer::
 	goto_if_eq VAR_RESULT, NO, SlateportCity_EventScript_DeliveryDeclined
 	special DeliveryDay_TryPurchase
 	switch VAR_RESULT
+	case 0, SlateportCity_EventScript_EnergyGuru_Shop
 	case 1, SlateportCity_EventScript_DeliveryBought
 	case 2, SlateportCity_EventScript_DeliveryNoMoney
 	case 3, SlateportCity_EventScript_DeliveryNoRoom

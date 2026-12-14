@@ -66,20 +66,19 @@ bool8 IsLeapYear(u32 year)
 u16 ConvertDateToDayCount(u8 year, u8 month, u8 day)
 {
     s32 i;
-    u16 dayCount = 0;
+    u16 dayCount;
 
-    for (i = year - 1; i >= 0; i--)
-    {
-        dayCount += 365;
+    if (month < MONTH_JAN || month > MONTH_DEC)
+        return 0;
 
-        if (IsLeapYear(i) == TRUE)
-            dayCount++;
-    }
+    // The RTC counts years from 2000 to 2099. Year 0 is a leap year,
+    // so the number of leap days in completed years is ceil(year / 4).
+    dayCount = year * 365 + (year + 3) / 4;
 
     for (i = 0; i < month - 1; i++)
         dayCount += sNumDaysInMonths[i];
 
-    if (month > MONTH_FEB && IsLeapYear(year) == TRUE)
+    if (month > MONTH_FEB && year % 4 == 0)
         dayCount++;
 
     dayCount += day;
@@ -162,7 +161,7 @@ bool8 RtcIsClockNotRunning(void)
 
 void RtcGetInfo(struct SiiRtcInfo *rtc)
 {
-    if (sErrorStatus & RTC_ERR_FLAG_MASK)
+    if (sErrorStatus & (RTC_INIT_ERROR | RTC_ERR_FLAG_MASK))
         *rtc = sRtcDummy;
     else
         RtcGetRawInfo(rtc);
@@ -213,33 +212,27 @@ u16 RtcCheckInfo(struct SiiRtcInfo *rtc)
 
     value = ConvertBcdToBinary(rtc->day);
 
-    if (value == 0xFF)
+    // A bad BCD month can decode to 0xFF. Never index the month
+    // table until the range check above has passed.
+    if (value == 0 || value > 31)
         errorFlags |= RTC_ERR_INVALID_DAY;
-
-    if (month == MONTH_FEB)
-    {
-        if (value > IsLeapYear(year) + sNumDaysInMonths[month - 1])
-            errorFlags |= RTC_ERR_INVALID_DAY;
-    }
-    else
-    {
-        if (value > sNumDaysInMonths[month - 1])
-            errorFlags |= RTC_ERR_INVALID_DAY;
-    }
+    else if (!(errorFlags & RTC_ERR_INVALID_MONTH)
+          && value > sNumDaysInMonths[month - 1] + (month == MONTH_FEB && IsLeapYear(year)))
+        errorFlags |= RTC_ERR_INVALID_DAY;
 
     value = ConvertBcdToBinary(rtc->hour);
 
-    if (value > HOURS_PER_DAY)
+    if (value >= HOURS_PER_DAY)
         errorFlags |= RTC_ERR_INVALID_HOUR;
 
     value = ConvertBcdToBinary(rtc->minute);
 
-    if (value > MINUTES_PER_HOUR)
+    if (value >= MINUTES_PER_HOUR)
         errorFlags |= RTC_ERR_INVALID_MINUTE;
 
     value = ConvertBcdToBinary(rtc->second);
 
-    if (value > SECONDS_PER_MINUTE)
+    if (value >= SECONDS_PER_MINUTE)
         errorFlags |= RTC_ERR_INVALID_SECOND;
 
     return errorFlags;

@@ -5327,6 +5327,7 @@ void UpdateRoute117WandererFlags(void)
 {
     u16 days = VarGet(VAR_DAYS);
     u16 daySel = days & 3;
+    u16 date = GetUnlockedCalendarDate();
     u16 s0 = SPECIES_ZIGZAGOON;
     u16 s1 = SPECIES_AZUMARILL;
     bool8 themed = TRUE;
@@ -5334,11 +5335,11 @@ void UpdateRoute117WandererFlags(void)
     u32 hash;
 
     // Thematic pair on the fixed special calendar dates.
-    if (IsLuvdiscDayToday())        { s0 = SPECIES_LUVDISC; s1 = SPECIES_LUVDISC; }
-    else if (IsSpookyDayToday())    { s0 = SPECIES_DUSKULL; s1 = SPECIES_SHUPPET; }
-    else if (IsHoennDayToday())     { s0 = SPECIES_TORCHIC; s1 = SPECIES_MUDKIP;  }
-    else if (IsTrickDayToday())     { s0 = SPECIES_DITTO;   s1 = SPECIES_KECLEON; }
-    else if (IsGiftDayToday())      { s0 = SPECIES_SNORUNT; s1 = SPECIES_SPHEAL;  }
+    if (date == DATE_LUVDISC_DAY)        { s0 = SPECIES_LUVDISC; s1 = SPECIES_LUVDISC; }
+    else if (date == DATE_SPOOKY_DAY)    { s0 = SPECIES_DUSKULL; s1 = SPECIES_SHUPPET; }
+    else if (date == DATE_HOENN_DAY)     { s0 = SPECIES_TORCHIC; s1 = SPECIES_MUDKIP;  }
+    else if (date == DATE_TRICK_DAY)     { s0 = SPECIES_DITTO;   s1 = SPECIES_KECLEON; }
+    else if (date == DATE_GIFT_DAY)      { s0 = SPECIES_SNORUNT; s1 = SPECIES_SPHEAL;  }
     else                              themed = FALSE;
 
     // ~1% per day that one wanderer is MEW. Hashed off the day count so it is
@@ -5725,9 +5726,18 @@ static bool8 BirthdayNameMatches(const u8 *a, const u8 *b)
     return TRUE;
 }
 
+static bool8 IsValidCalendarDate(u16 date)
+{
+    u8 month = date >> 8;
+    u8 day = date & 0xFF;
+
+    return month >= 1 && month <= ARRAY_COUNT(sCalendarMonthLengths)
+        && day >= 1 && day <= sCalendarMonthLengths[month - 1];
+}
+
 bool8 IsCalendarDateSet(void)
 {
-    return VarGet(VAR_CALENDAR_BASE) != 0;
+    return IsValidCalendarDate(VarGet(VAR_CALENDAR_BASE));
 }
 
 // Current virtual month/day (1-based). month/day are 0 if no date is set.
@@ -5736,7 +5746,7 @@ void GetVirtualDate(u8 *month, u8 *day)
     u16 base = VarGet(VAR_CALENDAR_BASE);
     s32 m, d, elapsed;
 
-    if (base == 0)
+    if (!IsValidCalendarDate(base))
     {
         *month = 0;
         *day = 0;
@@ -5776,7 +5786,7 @@ static bool8 GetPlayerBirthdayDate(u8 *bMonth, u8 *bDay)
         }
     }
     custom = VarGet(VAR_PLAYER_BIRTHDAY);
-    if (custom != 0)
+    if (IsValidCalendarDate(custom))
     {
         *bMonth = (custom >> 8) & 0xFF;
         *bDay = custom & 0xFF;
@@ -6097,9 +6107,11 @@ void FanClub_StartBirthdayEntry(void)
     u8 taskId = CreateTask(Task_BirthdaySpinner, 80);
     u16 custom = VarGet(VAR_PLAYER_BIRTHDAY);
 
+    if (!IsValidCalendarDate(custom))
+        custom = 0x0101;
     gTasks[taskId].tPhase = BDAY_SPINNER_PHASE_MONTH;
-    gTasks[taskId].tMonth = (custom != 0) ? ((custom >> 8) & 0xFF) : 1;
-    gTasks[taskId].tDay = (custom != 0) ? (custom & 0xFF) : 1;
+    gTasks[taskId].tMonth = custom >> 8;
+    gTasks[taskId].tDay = custom & 0xFF;
     gTasks[taskId].tWindowId = AddWindow(&sBirthdaySpinnerWinTemplate);
     SetStandardWindowBorderStyle(gTasks[taskId].tWindowId, FALSE);
     PrintBirthdaySpinnerValue(gTasks[taskId].tWindowId, gTasks[taskId].tMonth);
@@ -6116,7 +6128,7 @@ u16 FanClub_GetBirthdayAskState(void)
         if (BirthdayNameMatches(gSaveBlock2Ptr->playerName, sPlayerBirthdays[i].name))
             return 2;
     }
-    if (VarGet(VAR_PLAYER_BIRTHDAY) != 0)
+    if (IsValidCalendarDate(VarGet(VAR_PLAYER_BIRTHDAY)))
         return 0;
     return 1;
 }
@@ -6132,14 +6144,16 @@ u16 FanClub_GetBirthdayAskState(void)
 // Unlike birthdays, special dates only activate once the National
 // Pokédex has been unlocked.
 
-static bool8 IsSpecialCalendarDate(u8 month, u8 day)
+// Read the clock once per decision, including decisions testing several
+// holidays. Zero means the calendar is unavailable or still locked.
+u16 GetUnlockedCalendarDate(void)
 {
-    u8 m, d;
+    u8 month, day;
 
-    if (!IsCalendarDateSet() || !IsNationalPokedexEnabled())
-        return FALSE;
-    GetVirtualDate(&m, &d);
-    return m == month && d == day;
+    if (!IsNationalPokedexEnabled())
+        return 0;
+    GetVirtualDate(&month, &day);
+    return (month << 8) | day;
 }
 
 // Spooky Day — October 31. Nurses get an eerie greeting, Mt. Pyre
@@ -6147,7 +6161,7 @@ static bool8 IsSpecialCalendarDate(u8 month, u8 day)
 // Pokémon (see wild_encounter.c and tv.c).
 u16 IsSpookyDayToday(void)
 {
-    return IsSpecialCalendarDate(10, 31);
+    return GetUnlockedCalendarDate() == DATE_SPOOKY_DAY;
 }
 
 // Hoenn Day — November 21 (Ruby/Sapphire's launch date). Hoenn-native
@@ -6155,14 +6169,14 @@ u16 IsSpookyDayToday(void)
 // often when generated (see battle_script_commands.c and pokemon.c).
 u16 IsHoennDayToday(void)
 {
-    return IsSpecialCalendarDate(11, 21);
+    return GetUnlockedCalendarDate() == DATE_HOENN_DAY;
 }
 
 // Trick Day — April 1. Half of all wild encounters, anywhere, are
 // secretly DITTO — and prankster DITTO shine twice as often.
 u16 IsTrickDayToday(void)
 {
-    return IsSpecialCalendarDate(4, 1);
+    return GetUnlockedCalendarDate() == DATE_TRICK_DAY;
 }
 
 // Luvdisc Day — February 14. LUVDISC swarm the ocean routes clutching
@@ -6170,7 +6184,7 @@ u16 IsTrickDayToday(void)
 // twice as well — and a few familiar faces get a little flustered.
 u16 IsLuvdiscDayToday(void)
 {
-    return IsSpecialCalendarDate(2, 14);
+    return GetUnlockedCalendarDate() == DATE_LUVDISC_DAY;
 }
 
 // Gift Day — December 25. A cold snap draws ICE Pokémon out across every
@@ -6181,28 +6195,22 @@ u16 IsLuvdiscDayToday(void)
 // pokemon.c, battle_script_commands.c, berry.c and the house/lab scripts.
 u16 IsGiftDayToday(void)
 {
-    return IsSpecialCalendarDate(12, 25);
+    return GetUnlockedCalendarDate() == DATE_GIFT_DAY;
 }
 
 // Delivery Day — the 1st of every month. The Slateport market's Energy
 // Guru stocks one special item, one purchase per month.
 u16 IsDeliveryDayToday(void)
 {
-    u8 m, d;
-
-    if (!IsCalendarDateSet() || !IsNationalPokedexEnabled())
-        return FALSE;
-    GetVirtualDate(&m, &d);
-    return d == 1;
+    return (GetUnlockedCalendarDate() & 0xFF) == 1;
 }
 
-// TRUE on any of the fixed special calendar dates (not birthdays/anniversary,
-// which arm latches). Pure date reads — safe to call from map load. Used to
-// keep Mirage Island visible on holidays.
 bool8 IsAnySpecialDateToday(void)
 {
-    return IsSpookyDayToday() || IsHoennDayToday() || IsTrickDayToday()
-        || IsLuvdiscDayToday() || IsGiftDayToday() || IsDeliveryDayToday();
+    u16 date = GetUnlockedCalendarDate();
+
+    return date == DATE_SPOOKY_DAY || date == DATE_HOENN_DAY || date == DATE_TRICK_DAY
+        || date == DATE_LUVDISC_DAY || date == DATE_GIFT_DAY || (date & 0xFF) == 1;
 }
 
 // TRUE for species in the (expanded) Hoenn regional dex.
@@ -6244,13 +6252,13 @@ static const struct
 // means "same month" without needing to track years.
 void DeliveryDay_GetTodaysOffer(void)
 {
-    u8 month, day;
+    u16 date = GetUnlockedCalendarDate();
+    u8 month = date >> 8;
     u16 stored, d;
 
     gSpecialVar_Result = 0;
-    if (!IsDeliveryDayToday())
+    if ((date & 0xFF) != 1)
         return;
-    GetVirtualDate(&month, &day); // also refreshes gLocalTime
     d = (u16)gLocalTime.days;
     stored = VarGet(VAR_DELIVERY_DAY_LAST);
     if (stored != 0 && (u16)(d - (stored - 1)) < 25)
@@ -6273,6 +6281,11 @@ void DeliveryDay_TryPurchase(void)
     u16 price;
 
     GetVirtualDate(&month, &day);
+    if (month == 0 || day != 1 || gSpecialVar_0x8004 != sDeliveryDayStock[month - 1].itemId)
+    {
+        gSpecialVar_Result = 0; // Offer expired while the prompt was open.
+        return;
+    }
     price = sDeliveryDayStock[month - 1].price;
     if (!IsEnoughMoney(&gSaveBlock1Ptr->money, price))
     {
@@ -6286,7 +6299,6 @@ void DeliveryDay_TryPurchase(void)
     }
     RemoveMoney(&gSaveBlock1Ptr->money, price);
     gSpecialVar_0x8004 = sDeliveryDayStock[month - 1].itemId;
-    RtcCalcLocalTime();
     VarSet(VAR_DELIVERY_DAY_LAST, (u16)gLocalTime.days + 1);
     gSpecialVar_Result = 1;
 }

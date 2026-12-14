@@ -2301,6 +2301,7 @@ void CreateBoxMon(struct BoxPokemon *boxMon, u16 species, u8 level, u8 fixedIV, 
             {
                 // Veritas shiny system: 1/8192 base odds, +1 roll per Shiny Charm
                 u32 shinyValue;
+                u16 date;
                 u32 maxRolls = BASE_SHINY_ROLLS;
                 u32 rolls = 0;
 
@@ -2330,15 +2331,16 @@ void CreateBoxMon(struct BoxPokemon *boxMon, u16 species, u8 level, u8 fixedIV, 
                 // anniversary — a doubly lucky day.
                 if (IsPlayerBirthdayToday() || IsSaveAnniversaryToday())
                     maxRolls += 2;
+                date = GetUnlockedCalendarDate();
                 // Trick Day: DITTO pranksters shine twice as often.
-                if (species == SPECIES_DITTO && IsTrickDayToday())
+                if (species == SPECIES_DITTO && date == DATE_TRICK_DAY)
                     maxRolls++;
                 // Hoenn Day: Hoenn natives shine twice as often.
-                if (IsHoennDayToday() && IsHoennNativeSpecies(species))
+                if (date == DATE_HOENN_DAY && IsHoennNativeSpecies(species))
                     maxRolls++;
                 // Gift Day: a lucky, snowy morning — every Pokémon shines
                 // twice as often.
-                if (IsGiftDayToday())
+                if (date == DATE_GIFT_DAY)
                     maxRolls++;
                 // If hasFixedPersonality (Everstone egg, Synchronize, Cute Charm),
                 // the caller crafted this personality to lock in traits, so never
@@ -6450,6 +6452,7 @@ void MonGainEVs(struct Pokemon *mon, u16 defeatedSpecies)
     u8 evs[NUM_STATS];
     u16 evIncrease = 0;
     u16 totalEVs = 0;
+    u16 date;
     u16 heldItem;
     u8 holdEffect;
     int i, multiplier;
@@ -6460,25 +6463,40 @@ void MonGainEVs(struct Pokemon *mon, u16 defeatedSpecies)
         totalEVs += evs[i];
     }
 
-    for (i = 0; i < NUM_STATS; i++)
+    if (totalEVs >= MAX_TOTAL_EVS)
+        return;
+
+    // A single award uses the same item, infection history and calendar
+    // bonuses for every stat. Keep the birthday/anniversary short circuit.
+    multiplier = CheckPartyHasHadPokerus(mon, 0) ? 2 : 1;
+    date = GetUnlockedCalendarDate();
+    if (IsPlayerBirthdayToday() || IsSaveAnniversaryToday() || date == DATE_GIFT_DAY)
+        multiplier *= 2;
+    if (date == DATE_HOENN_DAY && IsHoennNativeSpecies(defeatedSpecies))
+        multiplier *= 2;
+
+    heldItem = GetMonData(mon, MON_DATA_HELD_ITEM, 0);
+    if (heldItem == ITEM_ENIGMA_BERRY)
     {
-        if (totalEVs >= MAX_TOTAL_EVS)
-            break;
-
-        if (CheckPartyHasHadPokerus(mon, 0))
-            multiplier = 2;
+        if (gMain.inBattle)
+            holdEffect = gEnigmaBerries[0].holdEffect;
         else
-            multiplier = 1;
+            holdEffect = gSaveBlock1Ptr->enigmaBerry.holdEffect;
+    }
+    else
+    {
+        holdEffect = ItemId_GetHoldEffect(heldItem);
+    }
 
-        // Birthday / save-anniversary / Gift Day bonus: double EVs (stacks
-        // with Pokérus and Macho Brace).
-        if (IsPlayerBirthdayToday() || IsSaveAnniversaryToday() || IsGiftDayToday())
-            multiplier *= 2;
+    if (holdEffect == HOLD_EFFECT_MACHO_BRACE)
+        multiplier *= 2;
 
-        // Hoenn Day: Hoenn natives yield double EVs.
-        if (IsHoennDayToday() && IsHoennNativeSpecies(defeatedSpecies))
-            multiplier *= 2;
+    // Training Day: double EV gains
+    if (IsPokeNewsActive(POKENEWS_TRAINING_DAY))
+        multiplier *= 2;
 
+    for (i = 0; i < NUM_STATS && totalEVs < MAX_TOTAL_EVS; i++)
+    {
         switch (i)
         {
         case STAT_HP:
@@ -6501,35 +6519,12 @@ void MonGainEVs(struct Pokemon *mon, u16 defeatedSpecies)
             break;
         }
 
-        heldItem = GetMonData(mon, MON_DATA_HELD_ITEM, 0);
-        if (heldItem == ITEM_ENIGMA_BERRY)
-        {
-            if (gMain.inBattle)
-                holdEffect = gEnigmaBerries[0].holdEffect;
-            else
-                holdEffect = gSaveBlock1Ptr->enigmaBerry.holdEffect;
-        }
-        else
-        {
-            holdEffect = ItemId_GetHoldEffect(heldItem);
-        }
-
-        if (holdEffect == HOLD_EFFECT_MACHO_BRACE)
-            evIncrease *= 2;
-
-        // Training Day: double EV gains
-        if (IsPokeNewsActive(POKENEWS_TRAINING_DAY))
-            evIncrease *= 2;
-
-        if (totalEVs + (s16)evIncrease > MAX_TOTAL_EVS)
-            evIncrease = ((s16)evIncrease + MAX_TOTAL_EVS) - (totalEVs + evIncrease);
-
-        if (evs[i] + (s16)evIncrease > MAX_PER_STAT_EVS)
-        {
-            int val1 = (s16)evIncrease + MAX_PER_STAT_EVS;
-            int val2 = evs[i] + evIncrease;
-            evIncrease = val1 - val2;
-        }
+        if (evIncrease > MAX_TOTAL_EVS - totalEVs)
+            evIncrease = MAX_TOTAL_EVS - totalEVs;
+        if (evIncrease > MAX_PER_STAT_EVS - evs[i])
+            evIncrease = MAX_PER_STAT_EVS - evs[i];
+        if (evIncrease == 0)
+            continue;
 
         evs[i] += evIncrease;
         totalEVs += evIncrease;
