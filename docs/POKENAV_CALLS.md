@@ -33,7 +33,7 @@ Fix: a failed pick no longer always drops. Half become a *casual call*
 (`FORCED_CALL_CASUAL`) — the same trainer rings, but with tip/rumour/chatter
 material instead of a rematch request.
 
-Two later additions layer on top:
+Three later additions layer on top:
 
 - **Pity timer** (`MATCH_CALL_PITY_STEPS` = 4000 in `TryStartMatchCall`): an
   independent step counter that forces a call attempt every 4000 steps,
@@ -41,13 +41,10 @@ Two later additions layer on top:
   call resets it; the two systems never touch each other's counters.
 - **Options toggle** (`FLAG_DISABLE_MATCH_CALLS`, options World tab): when set,
   `TryStartMatchCall` returns immediately and no match call ever fires.
-- **Player-dialed calls** (`MatchCall_MaybeGoCasualForPlayerCall`, called from
-  `GetMatchCallMessageText` in `pokenav_match_call_list.c`): dialing a generic
-  trainer yourself now has a 1-in-2 shot at the casual pool when the trainer
-  has no rematch business — previously `forcedCallType` was only ever set by
-  the overworld triggers, so dialed calls could never leave the vanilla pools.
-  Rematch offers always win: the helper bails out on the same (deterministic)
-  checks `SelectMatchCallMessage` uses.
+- **Player-dialed calls** pass the rematch index from `GetMatchCallMessageText`
+  to `SelectMatchCallMessage` with `playerDialed` set. A generic trainer gets
+  a 1-in-2 chance of casual dialogue after both rematch checks fail. Incoming
+  calls already made this roll when selecting a caller.
 
 **b) A frozen RTC jams the 10-minute gate forever.** `UpdateMatchCallMinutesCounter()`
 compares `gLocalTime` against a stored minute. On a cart with a dead RTC battery
@@ -61,10 +58,9 @@ within ~120 such checks, so 120 checks with no movement means the clock is dead.
 From then on the wait is emulated with steps (one pass per 600 steps). Players
 with a working RTC never reach the counter.
 
-**Pacing was NOT made faster.** The 10-minute gate is untouched at vanilla.
-The per-attempt chance was in fact *lowered*: `Random() % 10 < callChance * 3`
-(30%, 60% with a lead Lightning Rod) became `Random() % 20 < callChance * 5`
-(25%, 50%), because a failed rematch pick can now still produce a call.
+The time gate stays at ten minutes. The current chance per attempt is 50%
+or 75% with a lead Lightning Rod Pokémon. The daily birthday wish bypasses
+this roll.
 
 ---
 
@@ -77,6 +73,7 @@ decides *what they say*. The two communicate through
 ```
 FORCED_CALL_NONE      vanilla rematch/chatter selection
 FORCED_CALL_BIRTHDAY  once-per-birthday wish
+FORCED_CALL_BIRTHDAY_SOON  once daily in the six days before the birthday
 FORCED_CALL_CASUAL    family A — registered trainer, new material
 FORCED_CALL_SPECIAL   family B — fixed caller, identified by specialCallId
 ```
@@ -93,12 +90,11 @@ Wallace, a Frontier Brain, Veritas. These people have **no entry in
 `sMatchCallTrainers`**, so their name is either baked into the text or written
 straight into `gStringVar1`.
 
-> ⚠️ **The one real trap in this change.** `GetTrainerMatchCallId()` scans
-> `sMatchCallTrainers` with `while (1)` and **no bound** — hand it a trainerId
-> that isn't in the table and it loops forever. So in `SelectMatchCallMessage()`
-> the `FORCED_CALL_SPECIAL` branch is placed **before** the
-> `matchCallId = GetTrainerMatchCallId(trainerId)` line, not after it like the
-> other two forced types. Do not reorder those.
+Normal calls use the same zero-based index in `gRematchTable` and
+`sMatchCallTrainers`. Their first 64 entries must stay in the same order.
+This avoids a reverse lookup and keeps trainer IDs separate from the
+end-of-table marker. Wilton has trainer ID 78, equal to `REMATCH_TABLE_ENTRIES`,
+and his valid call index is 8. Fixed callers bypass index validation.
 
 Family B is offered *first*, before the registered-trainer pick, and before the
 `numRegistered == 0` early-out — so these calls work even for a player with no
@@ -368,8 +364,8 @@ only a pick with no battle business is converted. There is deliberately
 
 ## 7. What to look at first when reviewing
 
-1. `SelectMatchCallMessage()` — the `FORCED_CALL_SPECIAL` branch must stay
-   above `GetTrainerMatchCallId()`. See the warning in §2.
+1. `SelectMatchCallMessage()` handles `FORCED_CALL_SPECIAL` before checking
+   the rematch index. Keep this order for callers without a table entry.
 2. `SelectCasualMatchCallText()` — `candidates[]` is sized `CASUAL_COUNT + 4`
    (18 possible pushes with the double-weighted chatter entries). Adding a
    category means re-counting the worst-case pushes against that size.

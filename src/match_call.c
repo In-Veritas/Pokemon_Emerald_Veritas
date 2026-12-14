@@ -110,9 +110,7 @@ enum
 
 // Veritas "family B" callers: people who are NOT in the rematch table, so
 // they have no matchCallId. Their name is baked into the message text (or
-// written straight into gStringVar1) and the whole vanilla
-// GetTrainerMatchCallId path is bypassed -- that function loops forever on
-// a trainerId it doesn't know about.
+// written straight into gStringVar1) before any rematch table access.
 enum
 {
     SPECIAL_CALL_VERITAS,
@@ -157,7 +155,7 @@ enum
 struct MatchCallState
 {
     u32 minutes;
-    u16 trainerId;
+    u16 matchCallId; // Index shared by gRematchTable and sMatchCallTrainers.
     u8 stepCounter;
     bool8 triggeredFromScript;
     u8 forcedCallType;
@@ -201,8 +199,7 @@ static EWRAM_DATA struct BattleFrontierStreakInfo sBattleFrontierStreakInfo = {0
 
 static u32 GetCurrentTotalMinutes(struct Time *);
 static u32 GetNumRegisteredNPCs(void);
-static u32 GetActiveMatchCallTrainerId(u32);
-static int GetTrainerMatchCallId(int);
+static u32 GetRegisteredMatchCallId(u32);
 static u16 GetRematchTrainerLocation(int);
 static bool32 TrainerIsEligibleForRematch(int);
 static void StartMatchCall(void);
@@ -829,6 +826,8 @@ static const struct MatchCallTrainerTextInfo sMatchCallTrainers[] =
         .differentRouteMatchCallTextId = TEXT_ID(REQ_TOPIC_DIFF_ROUTE, 9),
     },
 };
+
+STATIC_ASSERT(ARRAY_COUNT(sMatchCallTrainers) == REMATCH_SPECIAL_TRAINER_START, MatchCallTrainerCount);
 
 static const struct MatchCallText sMatchCallWildBattleTexts[] =
 {
@@ -1553,7 +1552,7 @@ static bool32 SelectMatchCallTrainer(void)
 {
     u32 matchCallId;
     u16 birthdayDaysAway;
-    u32 numRegistered = GetNumRegisteredNPCs();
+    u32 numRegistered;
 
     sMatchCallState.forcedCallType = FORCED_CALL_NONE;
     sMatchCallState.triggeredFromScript = FALSE;
@@ -1566,12 +1565,16 @@ static bool32 SelectMatchCallTrainer(void)
         return TRUE;
     }
 
+    numRegistered = GetNumRegisteredNPCs();
     if (numRegistered == 0)
         return FALSE;
 
-    sMatchCallState.trainerId = GetActiveMatchCallTrainerId(Random() % numRegistered);
-    if (sMatchCallState.trainerId == REMATCH_TABLE_ENTRIES)
+    // Use the table index throughout. Trainer IDs can equal the old
+    // REMATCH_TABLE_ENTRIES sentinel (e.g. Wilton, trainer 78).
+    matchCallId = GetRegisteredMatchCallId(Random() % numRegistered);
+    if (matchCallId >= ARRAY_COUNT(sMatchCallTrainers))
         return FALSE;
+    sMatchCallState.matchCallId = matchCallId;
 
     // Veritas: on the player's birthday, the first call of the day is a
     // birthday wish from whichever registered trainer got picked. It skips
@@ -1583,7 +1586,6 @@ static bool32 SelectMatchCallTrainer(void)
         return TRUE;
     }
 
-    matchCallId = GetTrainerMatchCallId(sMatchCallState.trainerId);
     if ((TrainerIsEligibleForRematch(matchCallId) && GetRematchTrainerLocation(matchCallId) == gMapHeader.regionMapSectionId)
      || ShouldTrainerRequestBattle(matchCallId))
         return TRUE;
@@ -1632,7 +1634,7 @@ static u32 GetNumRegisteredNPCs(void)
     return count;
 }
 
-static u32 GetActiveMatchCallTrainerId(u32 activeMatchCallId)
+static u32 GetRegisteredMatchCallId(u32 activeMatchCallId)
 {
     u32 i;
     for (i = 0; i < REMATCH_SPECIAL_TRAINER_START; i++)
@@ -1640,7 +1642,7 @@ static u32 GetActiveMatchCallTrainerId(u32 activeMatchCallId)
         if (FlagGet(FLAG_MATCH_CALL_REGISTERED + i))
         {
             if (!activeMatchCallId)
-                return gRematchTable[i].trainerIds[0];
+                return i;
 
             activeMatchCallId--;
         }
@@ -1655,13 +1657,13 @@ static u32 GetActiveMatchCallTrainerId(u32 activeMatchCallId)
     - Every 10th step
     - Every 10 minutes (Veritas: if the cart's RTC is frozen, which would
       jam this gate forever, the wait is emulated with steps instead)
-    - 1/4 of the time (1/2 with a lead Lightning Rod Pokémon; always, for
+    - 1/2 of the time (3/4 with a lead Lightning Rod Pokémon; always, for
       the once-per-day birthday call). Vanilla was 3/10 and 3/5.
     - If in a valid outdoor map (not Safari Zone, not underwater, not Mt Chimney with Team Magma, not Sootopolis with legendaries)
     - If a caller is selected. Veritas: a fixed caller who isn't in the
       rematch table (Mom, Steven, a Frontier Brain, Veritas himself) is
       offered first; then, on the player's birthday, the pick always
-      succeeds; otherwise a third of the picks that fail vanilla's rematch
+      succeeds; otherwise half of the picks that fail vanilla's rematch
       gate become casual calls instead of silently dropping.
       See docs/POKENAV_CALLS.md.
 */
@@ -1872,7 +1874,7 @@ static bool32 MatchCall_PrintIntro(u8 taskId)
 
         // Ready the message
         if (!sMatchCallState.triggeredFromScript)
-            SelectMatchCallMessage(sMatchCallState.trainerId, gStringVar4);
+            SelectMatchCallMessage(sMatchCallState.matchCallId, gStringVar4, FALSE);
         InitMatchCallTextPrinter(tWindowId, gStringVar4);
         return TRUE;
     }
@@ -2047,50 +2049,14 @@ static u16 GetRematchTrainerLocation(int matchCallId)
     return mapHeader->regionMapSectionId;
 }
 
-static u32 GetNumRematchTrainersFought(void)
+bool32 SelectMatchCallMessage(u32 matchCallId, u8 *str, bool32 playerDialed)
 {
-    u32 i, count;
-    for (i = 0, count = 0; i < REMATCH_SPECIAL_TRAINER_START; i++)
-    {
-        if (HasTrainerBeenFought(gRematchTable[i].trainerIds[0]))
-            count++;
-    }
-
-    return count;
-}
-
-// Look through the rematch table for trainers that have been defeated once before.
-// Return the index into the rematch table of the nth defeated trainer,
-// or REMATCH_TABLE_ENTRIES if fewer than n rematch trainers have been defeated.
-static u32 GetNthRematchTrainerFought(int n)
-{
-    u32 i, count;
-
-    for (i = 0, count = 0; i < REMATCH_TABLE_ENTRIES; i++)
-    {
-        if (HasTrainerBeenFought(gRematchTable[i].trainerIds[0]))
-        {
-            if (count == n)
-                return i;
-
-            count++;
-        }
-    }
-
-    return REMATCH_TABLE_ENTRIES;
-}
-
-bool32 SelectMatchCallMessage(int trainerId, u8 *str)
-{
-    u32 matchCallId;
     const struct MatchCallText *matchCallText;
     bool32 newRematchRequest = FALSE;
 
     sBattleFrontierStreakInfo.facilityId = 0;
 
-    // Veritas: a family B caller has no entry in sMatchCallTrainers, so this
-    // MUST come before GetTrainerMatchCallId -- that function scans the
-    // table with no bound and never returns for an unknown trainerId.
+    // Fixed callers have no rematch index.
     if (sMatchCallState.forcedCallType == FORCED_CALL_SPECIAL)
     {
         sMatchCallState.forcedCallType = FORCED_CALL_NONE;
@@ -2098,7 +2064,12 @@ bool32 SelectMatchCallMessage(int trainerId, u8 *str)
         return FALSE;
     }
 
-    matchCallId = GetTrainerMatchCallId(trainerId);
+    if (matchCallId >= ARRAY_COUNT(sMatchCallTrainers))
+    {
+        sMatchCallState.forcedCallType = FORCED_CALL_NONE;
+        StringCopy(str, gText_CallCantBeMadeHere);
+        return FALSE;
+    }
 
     // Veritas: forced call types decided at trigger time (see
     // SelectMatchCallTrainer). Birthday wish: once per birthday, latched by
@@ -2143,6 +2114,12 @@ bool32 SelectMatchCallMessage(int trainerId, u8 *str)
         newRematchRequest = TRUE;
         UpdateRematchIfDefeated(matchCallId);
     }
+    // A player-dialed call gets the same casual roll as before, after
+    // both rematch checks. Incoming calls already rolled at trigger time.
+    else if (playerDialed && Random() % 2)
+    {
+        matchCallText = SelectCasualMatchCallText(matchCallId, str);
+    }
     else if (Random() % 3)
     {
         // Message talking about a battle the NPC had
@@ -2156,34 +2133,6 @@ bool32 SelectMatchCallMessage(int trainerId, u8 *str)
 
     BuildMatchCallString(matchCallId, matchCallText, str);
     return newRematchRequest;
-}
-
-// Veritas: called by the PokeNav call list right before SelectMatchCallMessage
-// when the player dials a generic (non-special) registered trainer. Without
-// this, player-dialed calls could never reach the casual pool -- forcedCallType
-// is only ever set by the overworld triggers -- so dialing a trainer served the
-// same handful of vanilla lines forever. Half of the calls with no battle
-// business to discuss become casual calls (tips, rumors, small talk) instead.
-// Battle business always wins: a rematch-ready trainer on this map or one
-// entitled to request a battle keeps the vanilla message (and its rematch
-// request), and ShouldTrainerRequestBattle is deterministic, so the check here
-// agrees with the one inside SelectMatchCallMessage.
-void MatchCall_MaybeGoCasualForPlayerCall(u16 trainerId)
-{
-    int matchCallId;
-
-    if (sMatchCallState.forcedCallType != FORCED_CALL_NONE)
-        return;
-
-    matchCallId = GetTrainerMatchCallId(trainerId);
-    if (TrainerIsEligibleForRematch(matchCallId)
-     && GetRematchTrainerLocation(matchCallId) == gMapHeader.regionMapSectionId)
-        return;
-    if (ShouldTrainerRequestBattle(matchCallId))
-        return;
-
-    if (Random() % 2)
-        sMatchCallState.forcedCallType = FORCED_CALL_CASUAL;
 }
 
 // ===========================================================================
@@ -2895,18 +2844,6 @@ static const struct MatchCallText *SelectCasualMatchCallText(int matchCallId, u8
     }
 }
 
-static int GetTrainerMatchCallId(int trainerId)
-{
-    int i = 0;
-    while (1)
-    {
-        if (sMatchCallTrainers[i].trainerId == trainerId)
-            return i;
-        else
-            i++;
-    }
-}
-
 static const struct MatchCallText *GetSameRouteMatchCallText(int matchCallId, u8 *str)
 {
     u16 textId = sMatchCallTrainers[matchCallId].sameRouteMatchCallTextId;
@@ -3216,27 +3153,32 @@ static bool32 ShouldTrainerRequestBattle(int matchCallId)
     int dayCount;
     int otId;
     u16 dewfordRand;
-    int numRematchTrainersFought;
-    int max, rand, n;
+    int i, count = 0, rank = -1;
+    int max, rand;
 
     if (GetNumOwnedBadges() < 5)
         return FALSE;
 
+    // Record the caller's zero-based rank while counting defeated trainers.
+    // The daily pick can fall outside this list, in which case nobody calls.
+    for (i = 0; i < REMATCH_SPECIAL_TRAINER_START; i++)
+    {
+        if (HasTrainerBeenFought(gRematchTable[i].trainerIds[0]))
+        {
+            if (i == matchCallId)
+                rank = count;
+            count++;
+        }
+    }
+    if (rank < 0) // Also covers an empty list, where max would be zero.
+        return FALSE;
+
     dayCount = RtcGetLocalDayCount();
     otId = GetTrainerId(gSaveBlock2Ptr->playerTrainerId) & 0xFFFF;
-
     dewfordRand = gSaveBlock1Ptr->dewfordTrends[0].rand;
-    numRematchTrainersFought = GetNumRematchTrainersFought();
-    max = (numRematchTrainersFought * 13) / 10;
+    max = (count * 13) / 10;
     rand = ((dayCount ^ dewfordRand) + (dewfordRand ^ GetGameStat(GAME_STAT_TRAINER_BATTLES))) ^ otId;
-    n = rand % max;
-    if (n < numRematchTrainersFought)
-    {
-        if (GetNthRematchTrainerFought(n) == matchCallId)
-            return TRUE;
-    }
-
-    return FALSE;
+    return rand % max == rank;
 }
 
 static u16 GetFrontierStreakInfo(u16 facilityId, u32 *topicTextId)
