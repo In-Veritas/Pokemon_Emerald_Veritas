@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <stdint.h>
 #include <limits>
 
 namespace json11 {
