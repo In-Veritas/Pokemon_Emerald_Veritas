@@ -157,4 +157,3 @@
 	.include "src/ui_birch_case.o"
 	.include "src/debug.o"
 	.include "src/debug_pokemon_creator.o"
-	
