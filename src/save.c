@@ -19,7 +19,7 @@
 
 static u16 CalculateChecksum(void *, u16);
 static bool8 ReadFlashSector(u8, struct SaveSector *);
-static u8 GetSaveValidStatus(const struct SaveSectorLocation *);
+static u8 GetSaveValidStatus(void);
 static u8 CopySaveSlotData(u16, struct SaveSectorLocation *);
 static u8 TryWriteSector(u8, u8 *);
 static u8 HandleWriteSector(u16, const struct SaveSectorLocation *);
@@ -479,7 +479,7 @@ static u8 TryLoadSaveSlot(u16 sectorId, struct SaveSectorLocation *locations)
     }
     else
     {
-        status = GetSaveValidStatus(locations);
+        status = GetSaveValidStatus();
         CopySaveSlotData(FULL_SAVE_SLOT, locations);
     }
 
@@ -505,16 +505,20 @@ static u8 CopySaveSlotData(u16 sectorId, struct SaveSectorLocation *locations)
     {
         ReadFlashSector(i + slotOffset, gReadWriteSector);
 
-        id = gReadWriteSector->id;
-        if (id == 0)
-            gLastWrittenSector = i;
-
+        // Keep the original checksum pass even for empty flash. Skipping
+        // it shifts the intro by a frame on first boot.
         checksum = CalculateChecksum(gReadWriteSector->data, SECTOR_DATA_SIZE);
 
-        // Only copy data for sectors whose signature and checksum fields are correct
-        if (gReadWriteSector->signature == SECTOR_SIGNATURE && gReadWriteSector->checksum == checksum)
+        // The footer is outside the checksum. Validate the location index
+        // separately before using it, even when the data is intact.
+        id = gReadWriteSector->id;
+        if (id < NUM_SECTORS_PER_SLOT
+         && gReadWriteSector->signature == SECTOR_SIGNATURE
+         && gReadWriteSector->checksum == checksum)
         {
             u16 j;
+            if (id == SECTOR_ID_SAVEBLOCK2)
+                gLastWrittenSector = i;
             for (j = 0; j < locations[id].size; j++)
                 ((u8 *)locations[id].data)[j] = gReadWriteSector->data[j];
         }
@@ -523,77 +527,41 @@ static u8 CopySaveSlotData(u16 sectorId, struct SaveSectorLocation *locations)
     return SAVE_STATUS_OK;
 }
 
-static u8 GetSaveValidStatus(const struct SaveSectorLocation *locations)
+static u8 CheckSaveSlot(u16 slotOffset, u32 *counter)
 {
-    u16 i;
-    u16 checksum;
-    u32 saveSlot1Counter = 0;
-    u32 saveSlot2Counter = 0;
     u32 validSectorFlags = 0;
     bool8 signatureValid = FALSE;
-    u8 saveSlot1Status;
-    u8 saveSlot2Status;
+    u16 i;
 
-    // Check save slot 1
     for (i = 0; i < NUM_SECTORS_PER_SLOT; i++)
     {
-        ReadFlashSector(i, gReadWriteSector);
-        if (gReadWriteSector->signature == SECTOR_SIGNATURE)
-        {
-            signatureValid = TRUE;
-            checksum = CalculateChecksum(gReadWriteSector->data, SECTOR_DATA_SIZE);
-            if (gReadWriteSector->checksum == checksum)
-            {
-                saveSlot1Counter = gReadWriteSector->counter;
-                validSectorFlags |= 1 << gReadWriteSector->id;
-            }
-        }
+        ReadFlashSector(slotOffset + i, gReadWriteSector);
+        if (gReadWriteSector->signature != SECTOR_SIGNATURE)
+            continue;
+
+        signatureValid = TRUE;
+        if (gReadWriteSector->id >= NUM_SECTORS_PER_SLOT)
+            continue;
+        if (gReadWriteSector->checksum != CalculateChecksum(gReadWriteSector->data, SECTOR_DATA_SIZE))
+            continue;
+
+        *counter = gReadWriteSector->counter;
+        validSectorFlags |= 1u << gReadWriteSector->id;
     }
 
-    if (signatureValid)
-    {
-        if (validSectorFlags == (1 << NUM_SECTORS_PER_SLOT) - 1)
-            saveSlot1Status = SAVE_STATUS_OK;
-        else
-            saveSlot1Status = SAVE_STATUS_ERROR;
-    }
-    else
-    {
-        // No sectors in slot 1 have the correct signature, treat it as empty
-        saveSlot1Status = SAVE_STATUS_EMPTY;
-    }
+    if (!signatureValid)
+        return SAVE_STATUS_EMPTY;
+    if (validSectorFlags != (1u << NUM_SECTORS_PER_SLOT) - 1)
+        return SAVE_STATUS_ERROR;
+    return SAVE_STATUS_OK;
+}
 
-    validSectorFlags = 0;
-    signatureValid = FALSE;
-
-    // Check save slot 2
-    for (i = 0; i < NUM_SECTORS_PER_SLOT; i++)
-    {
-        ReadFlashSector(i + NUM_SECTORS_PER_SLOT, gReadWriteSector);
-        if (gReadWriteSector->signature == SECTOR_SIGNATURE)
-        {
-            signatureValid = TRUE;
-            checksum = CalculateChecksum(gReadWriteSector->data, SECTOR_DATA_SIZE);
-            if (gReadWriteSector->checksum == checksum)
-            {
-                saveSlot2Counter = gReadWriteSector->counter;
-                validSectorFlags |= 1 << gReadWriteSector->id;
-            }
-        }
-    }
-
-    if (signatureValid)
-    {
-        if (validSectorFlags == (1 << NUM_SECTORS_PER_SLOT) - 1)
-            saveSlot2Status = SAVE_STATUS_OK;
-        else
-            saveSlot2Status = SAVE_STATUS_ERROR;
-    }
-    else
-    {
-        // No sectors in slot 2 have the correct signature, treat it as empty.
-        saveSlot2Status = SAVE_STATUS_EMPTY;
-    }
+static u8 GetSaveValidStatus(void)
+{
+    u32 saveSlot1Counter = 0;
+    u32 saveSlot2Counter = 0;
+    u8 saveSlot1Status = CheckSaveSlot(0, &saveSlot1Counter);
+    u8 saveSlot2Status = CheckSaveSlot(NUM_SECTORS_PER_SLOT, &saveSlot2Counter);
 
     if (saveSlot1Status == SAVE_STATUS_OK && saveSlot2Status == SAVE_STATUS_OK)
     {
@@ -919,7 +887,7 @@ u16 GetSaveBlocksPointersBaseOffset(void)
     if (gFlashMemoryPresent != TRUE)
         return 0;
     UpdateSaveAddresses();
-    GetSaveValidStatus(gRamSaveSectorLocations);
+    GetSaveValidStatus();
     slotOffset = NUM_SECTORS_PER_SLOT * (gSaveCounter % NUM_SAVE_SLOTS);
     for (i = 0; i < NUM_SECTORS_PER_SLOT; i++)
     {
