@@ -45,30 +45,30 @@ SECTOR_ID_PKMN_STORAGE_START = 5
 SECTOR_ID_PKMN_STORAGE_END = 13
 
 # =============================================================================
-# Veritas SaveBlock field offsets (empirically verified from agbcc builds)
-# NOTE: Host GCC gives DIFFERENT offsets due to struct packing differences.
-#       These offsets were verified against real save files.
+# Veritas v5 offsets from agbcc. tests/test_save_layout.py checks these
+# against the same headers and compiler used for the ROM.
 # =============================================================================
 
-# SaveBlock2 offsets
+SAVE_VERSION = 5
 SB2_OFF_ENCRYPTION_KEY = 0x00B4
 
-# SaveBlock1 offsets
 SB1_OFF_MONEY = 0x0498
 SB1_OFF_COINS = 0x049C
 SB1_OFF_PC_ITEMS = 0x04A0
-SB1_OFF_FLAGS = 0x1270  # from save.v0.h struct comment (unchanged between versions)
+SB1_OFF_FLAGS = 0x13D8
+SB1_OFF_GAME_STATS = 0x1714
 SB1_OFF_SECRET_BASES = 0x1C14
-SB1_OFF_TV_SHOWS = 0x260C
-SB1_OFF_POKE_NEWS = 0x2990  # tvShows + 25*36
+SB1_OFF_TV_SHOWS = 0x2804
+SB1_OFF_POKE_NEWS = 0x2B88
 SB1_OFF_OLD_MAN = 0x2E60
-SB1_OFF_DEWFORD_TRENDS = 0x2EA0  # oldMan + 64
-SB1_OFF_CONTEST_WINNERS = 0x2EC8  # dewfordTrends + 5*8
-SB1_OFF_LINK_BATTLE_RECORDS = 0x3198
-# These offsets are approximate (not fully verified with agbcc)
-SB1_OFF_RECORD_MIXING_GIFT = 0x3B14  # approximate
-SB1_OFF_LILYCOVE_LADY = 0x3B58  # approximate
-SB1_OFF_TRAINER_NAME_RECORDS = 0x3BA0  # approximate
+SB1_OFF_DEWFORD_TRENDS = 0x2EA0
+SB1_OFF_CONTEST_WINNERS = 0x2EC8
+SB1_OFF_LINK_BATTLE_RECORDS = 0x3188
+SB1_OFF_RECORD_MIXING_GIFT = 0x39E4
+SB1_OFF_LILYCOVE_LADY = 0x3A28
+SB1_OFF_TRAINER_NAME_RECORDS = 0x3A68
+WINNER_MON_NAME = 11
+WINNER_TRAINER_NAME = 22
 
 # Struct sizes
 SIZEOF_TV_SHOW = 36
@@ -91,12 +91,11 @@ TRAINER_NAME_RECORDS_COUNT = 20
 PLAYER_NAME_LENGTH = 7
 
 # Game stats
-SB1_OFF_GAME_STATS = 0x159C  # u32 gameStats[64]
 GAME_STAT_FIRST_HOF_PLAY_TIME = 1
 GAME_STAT_ENTERED_HOF = 10
 
 # Flags
-FLAG_SYS_GAME_CLEAR = 0x864
+FLAG_SYS_GAME_CLEAR = 0x8C4
 
 # Known player names for fuzzy repair (GBA encoded)
 KNOWN_NAMES = [
@@ -110,8 +109,13 @@ KNOWN_NAMES = [
 def try_fuzzy_name_repair(name_data, max_len):
     """Try to fix a name where only the first 1-2 bytes are corrupted.
     Returns the fixed name bytes if matched, or None."""
+    # A matching suffix alone is common among healthy names.
+    if all(is_valid_name_byte(b) for b in name_data.split(b'\xff', 1)[0]):
+        return None
     for known in KNOWN_NAMES:
         known_len = len(known) - 1  # exclude EOS
+        if known_len >= max_len or name_data[known_len] != 0xFF:
+            continue
         for start_pos in range(1, min(3, known_len)):
             match = True
             for m in range(start_pos, known_len):
@@ -317,37 +321,29 @@ class SaveFile:
             print("Standard Emerald save format detected")
 
     def _find_active_slot(self):
-        slot_complete = [False, False]
+        # Prefer intact slots. Keep manual checksum recovery available if
+        # neither copy passes validation. A complete slot has each ID once.
+        complete = []
         for slot in range(NUM_SAVE_SLOTS):
-            max_counter = 0
-            valid = False
+            base = slot * NUM_SECTORS_PER_SLOT
             found_ids = set()
-            for sector_idx in range(NUM_SECTORS_PER_SLOT):
-                disk_sector = slot * NUM_SECTORS_PER_SLOT + sector_idx
-                sector = self.sectors[disk_sector]
-                sig = struct.unpack_from('<I', sector, OFF_SIGNATURE)[0]
+            self.slot_counters[slot] = 0
+            for sector in self.sectors[base:base + NUM_SECTORS_PER_SLOT]:
+                sid, _, sig, counter = struct.unpack_from('<HHII', sector, OFF_ID)
                 if sig == SECTOR_SIGNATURE:
-                    counter = struct.unpack_from('<I', sector, OFF_COUNTER)[0]
-                    sid = struct.unpack_from('<H', sector, OFF_ID)[0]
                     found_ids.add(sid)
-                    if counter > max_counter or not valid:
-                        max_counter = counter
-                    valid = True
-            self.slot_counters[slot] = max_counter if valid else 0
-            # A slot is complete only if all 14 sector IDs (0-13) are present
-            slot_complete[slot] = (found_ids == set(range(NUM_SECTORS_PER_SLOT)))
+                    self.slot_counters[slot] = counter
+            if found_ids == set(range(NUM_SECTORS_PER_SLOT)):
+                complete.append(slot)
 
-        # Prefer the complete slot with the higher counter
-        if slot_complete[1] and slot_complete[0]:
-            self.active_slot = 1 if self.slot_counters[1] > self.slot_counters[0] else 0
-        elif slot_complete[1]:
-            self.active_slot = 1
-        elif slot_complete[0]:
-            self.active_slot = 0
+        intact = [i for i in complete if not self.verify_checksums(i)]
+        if not intact:
+            print("WARNING: No intact save slot. Check sectors before editing.")
+        candidates = intact or complete or range(NUM_SAVE_SLOTS)
+        if len(candidates) == 2 and set(self.slot_counters) == {0, 0xFFFFFFFF}:
+            self.active_slot = self.slot_counters.index(0)
         else:
-            # Neither slot is complete — fall back to higher counter
-            self.active_slot = 1 if self.slot_counters[1] > self.slot_counters[0] else 0
-            print("WARNING: Neither save slot has all 14 sectors! Save may be corrupted.")
+            self.active_slot = max(candidates, key=self.slot_counters.__getitem__)
 
     def _get_sector_by_id(self, sector_id, slot=None):
         if slot is None:
@@ -376,7 +372,16 @@ class SaveFile:
         self.sectors[disk_idx][:SECTOR_DATA_SIZE] = data[:SECTOR_DATA_SIZE]
         self._recalculate_sector_checksum(disk_idx)
 
+    def has_current_layout(self, slot=None):
+        sb2 = self._get_saveblock2_data(slot)
+        return sb2[0] == 0xFF and struct.unpack_from('<H', sb2, 2)[0] == SAVE_VERSION
+
     def _write_saveblock1_data(self, data, slot=None):
+        # The alternate slot can still contain an older layout after migration.
+        if not self.has_current_layout(slot):
+            raise ValueError("Field edits require a Veritas v5 slot")
+        if self.verify_checksums(slot):
+            raise ValueError("Skipping damaged slot")
         offset = 0
         for sid in range(SECTOR_ID_SAVEBLOCK1_START, SECTOR_ID_SAVEBLOCK1_END + 1):
             disk_idx = self._get_sector_by_id(sid, slot)
@@ -409,12 +414,17 @@ class SaveFile:
             slot = self.active_slot
         base = slot * NUM_SECTORS_PER_SLOT
         bad = []
+        seen = set()
         for disk_idx in range(base, base + NUM_SECTORS_PER_SLOT):
             sector = self.sectors[disk_idx]
             sig = struct.unpack_from('<I', sector, OFF_SIGNATURE)[0]
             if sig != SECTOR_SIGNATURE:
                 bad.append((disk_idx, "bad signature"))
                 continue
+            sid = struct.unpack_from('<H', sector, OFF_ID)[0]
+            if sid >= NUM_SECTORS_PER_SLOT or sid in seen:
+                bad.append((disk_idx, f"invalid or duplicate sector ID {sid}"))
+            seen.add(sid)
             stored_checksum = struct.unpack_from('<H', sector, OFF_CHECKSUM)[0]
             computed = calculate_checksum(sector[:SECTOR_DATA_SIZE])
             if stored_checksum != computed:
@@ -478,10 +488,9 @@ class SaveFile:
 
     def set_game_stat(self, stat_id, value):
         """Write a decrypted u32 game stat to SaveBlock1 (both slots). XOR-encrypts with key."""
-        off = self._find_game_stats_offset()
-        if off is None:
-            print("  ERROR: Could not find gameStats offset.")
-            return
+        if not 0 <= stat_id < 64:
+            raise ValueError("Invalid game stat ID")
+        off = SB1_OFF_GAME_STATS
         key = self.get_encryption_key()
         encrypted = value ^ key
         stat_offset = off + stat_id * 4
@@ -533,35 +542,10 @@ class SaveFile:
     # Game Stats (encrypted with encryptionKey)
     # =========================================================================
 
-    def _find_game_stats_offset(self):
-        """Auto-detect gameStats offset by searching for encrypted values."""
-        if hasattr(self, '_game_stats_offset'):
-            return self._game_stats_offset
-
-        sb1 = self._get_saveblock1_data()
-        key = self.get_encryption_key()
-
-        # Search for a block where decrypted stat[0] (saved count) is reasonable
-        # and stat[5] (steps) is reasonable
-        for off in range(0x0800, SB1_OFF_SECRET_BASES, 4):
-            if off + 64 * 4 > len(sb1):
-                break
-            saved = struct.unpack_from('<I', sb1, off)[0] ^ key
-            steps = struct.unpack_from('<I', sb1, off + 20)[0] ^ key
-            battles = struct.unpack_from('<I', sb1, off + 28)[0] ^ key
-            captures = struct.unpack_from('<I', sb1, off + 44)[0] ^ key
-            if (1 <= saved <= 100000 and 0 <= steps <= 10000000 and
-                0 <= battles <= 1000000 and 0 <= captures <= 100000):
-                self._game_stats_offset = off
-                return off
-
-        self._game_stats_offset = None
-        return None
-
     def get_game_stat(self, stat_id):
-        off = self._find_game_stats_offset()
-        if off is None:
-            return None
+        if not 0 <= stat_id < 64:
+            raise ValueError("Invalid game stat ID")
+        off = SB1_OFF_GAME_STATS
         sb1 = self._get_saveblock1_data()
         key = self.get_encryption_key()
         stat_offset = off + stat_id * 4
@@ -604,7 +588,7 @@ class SaveFile:
             m = int(m_str) if m_str else 0
             s = int(s_str) if s_str else 0
 
-            if h < 0 or m < 0 or m > 59 or s < 0 or s > 59:
+            if not 0 <= h <= 0xFFFF or m < 0 or m > 59 or s < 0 or s > 59:
                 print("  Invalid time values.")
                 return
 
@@ -616,7 +600,7 @@ class SaveFile:
                 if hof_count == 0 or hof_count is None:
                     self.set_game_stat(GAME_STAT_ENTERED_HOF, 1)
                     print("  Also set HOF entries to 1.")
-                print("  HOF debut time updated in both save slots.")
+                print("  HOF debut time updated in compatible slots.")
             else:
                 print("  Cancelled.")
         except ValueError:
@@ -1004,10 +988,9 @@ class SaveFile:
         print("\n--- Dewford Trends ---")
         for i in range(DEWFORD_TRENDS_COUNT):
             trend_off = off + i * SIZEOF_DEWFORD_TREND
-            word1 = struct.unpack_from('<H', sb1, trend_off)[0]
-            word2 = struct.unpack_from('<H', sb1, trend_off + 2)[0]
-            max_trendiness = struct.unpack_from('<H', sb1, trend_off + 4)[0]
-            cur_trendiness = struct.unpack_from('<H', sb1, trend_off + 6)[0]
+            packed, _, word1, word2 = struct.unpack_from('<4H', sb1, trend_off)
+            cur_trendiness = packed & 0x7F
+            max_trendiness = (packed >> 7) & 0x7F
             print(f"  Trend {i + 1}: words=0x{word1:04X}/0x{word2:04X}, trendiness={cur_trendiness}/{max_trendiness}")
 
     # =========================================================================
@@ -1029,7 +1012,7 @@ class SaveFile:
                 continue
 
             # Owner name is at offset 2 in SecretBase struct
-            owner_name = decode_gba_string(sb1[base_off + 2:base_off + 2 + 8])
+            owner_name = decode_gba_string(sb1[base_off + 2:base_off + 2 + PLAYER_NAME_LENGTH])
             owner_label = "PLAYER" if i == 0 else f"Other #{i}"
 
             print(f"  Slot {i:2d} ({owner_label}): baseId={secret_base_id}, owner={owner_name}")
@@ -1080,9 +1063,10 @@ class SaveFile:
         print("\n--- Contest Winners ---")
         for i in range(CONTEST_WINNERS_COUNT):
             cw_off = off + i * SIZEOF_CONTEST_WINNER
-            # ContestWinner struct: nickname[11], trainerName[8], ...
-            nickname = decode_gba_string(sb1[cw_off:cw_off + 11])
-            trainer_name = decode_gba_string(sb1[cw_off + 11:cw_off + 19])
+            nick_off = cw_off + WINNER_MON_NAME
+            name_off = cw_off + WINNER_TRAINER_NAME
+            nickname = decode_gba_string(sb1[nick_off:nick_off + 11])
+            trainer_name = decode_gba_string(sb1[name_off:name_off + 8])
 
             if not nickname.strip() and not trainer_name.strip():
                 continue
@@ -1297,7 +1281,7 @@ class SaveFile:
             if confirm == 'y':
                 self.set_game_stat(GAME_STAT_FIRST_HOF_PLAY_TIME, 0)
                 self.set_game_stat(GAME_STAT_ENTERED_HOF, 0)
-                print("  Cleared HOF stats from both save slots.")
+                print("  Cleared HOF stats from compatible slots.")
                 # Re-read sb1 since we wrote to it
                 sb1 = self._get_saveblock1_data()
 
@@ -1365,7 +1349,7 @@ class SaveFile:
                 }
                 corrupt_entries.append(entry)
 
-        # 2. Secret bases (skip index 0 = player's own)
+        # 2. Secret bases
         off = SB1_OFF_SECRET_BASES
         for i in range(SECRET_BASES_COUNT):
             base_off = off + i * SIZEOF_SECRET_BASE
@@ -1373,18 +1357,18 @@ class SaveFile:
                 continue
             # Owner name at offset 2 in SecretBase struct
             name_off = base_off + 2
-            name_data = sb1[name_off:name_off + 8]
-            issues = self._check_name_corruption(name_data, 8)
+            name_data = sb1[name_off:name_off + PLAYER_NAME_LENGTH]
+            issues = self._check_name_corruption(name_data, PLAYER_NAME_LENGTH)
             if issues:
                 label = "Player's base" if i == 0 else f"Other #{i}"
-                decoded = decode_gba_string(name_data, 8)
-                hex_str = self._format_name_hex(name_data, 8)
+                decoded = decode_gba_string(name_data, PLAYER_NAME_LENGTH)
+                hex_str = self._format_name_hex(name_data, PLAYER_NAME_LENGTH)
                 entry = {
                     'type': f'Secret Base ({label})',
                     'index': i,
                     'offset': base_off,
                     'name_offset': name_off,
-                    'max_len': 8,
+                    'max_len': PLAYER_NAME_LENGTH,
                     'decoded': decoded,
                     'hex': hex_str,
                     'issues': issues,
@@ -1395,10 +1379,9 @@ class SaveFile:
         off = SB1_OFF_CONTEST_WINNERS
         for i in range(CONTEST_WINNERS_COUNT):
             cw_off = off + i * SIZEOF_CONTEST_WINNER
-            # nickname at offset 0 (11 bytes), trainerName at offset 11 (8 bytes)
             for field_name, field_off, field_len in [
-                ('Nickname', cw_off, 11),
-                ('Trainer', cw_off + 11, 8),
+                ('Nickname', cw_off + WINNER_MON_NAME, 11),
+                ('Trainer', cw_off + WINNER_TRAINER_NAME, 8),
             ]:
                 name_data = sb1[field_off:field_off + field_len]
                 if all(b == 0 or b == 0xFF for b in name_data[:field_len]):
@@ -1429,8 +1412,11 @@ class SaveFile:
             try:
                 sb1_other = self._get_saveblock1_data(other_slot)
                 for rec_fix in link_records:
-                    for b_idx in range(8):
-                        sb1_other[rec_fix['entry_off'] + b_idx] = sb1[rec_fix['entry_off'] + b_idx]
+                    pos = rec_fix['entry_off']
+                    original = sb1_other[pos:pos + 8]
+                    fixed = try_fuzzy_name_repair(original, 8)
+                    if fixed and fixed == rec_fix['name_data']:
+                        sb1_other[pos:pos + 8] = fixed
                 self._write_saveblock1_data(sb1_other, other_slot)
             except (ValueError, IndexError):
                 pass
@@ -1670,6 +1656,11 @@ def main():
         if choice == '0':
             print("Exiting.")
             break
+
+        elif (loaded and choice not in ('1', '13', '14', '15', '18', '19')
+              and (not save.has_current_layout() or save.verify_checksums())):
+            print("Field access requires an intact Veritas v5 slot. Raw sector and checksum tools remain available.")
+            continue
 
         elif choice == '1':
             filepath = input("Enter save file path: ").strip().strip('"')

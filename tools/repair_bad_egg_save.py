@@ -33,7 +33,7 @@ fails, tries the known original keys, and can:
 With no action flag the tool only scans and reports. Actions write in place
 after saving a .bak copy next to the file.
 
-Layout note: offsets below are THIS HACK's save layout, computed from its
+Layout note: offsets below are for Veritas v5, computed from its
 headers (SaveBlock1 has secretBaseWarp added, unused_9C2 removed and a
 120-slot item pocket; SaveBlock2 has _saveSentinel/saveVersion/playerLookStyle
 prepended). They do NOT match vanilla Emerald. Several sanity checks validate
@@ -59,16 +59,9 @@ SECTOR_ID_SAVEBLOCK1_END = 4
 SECTOR_ID_PKMN_STORAGE_START = 5
 SECTOR_ID_PKMN_STORAGE_END = 13
 
-# Bytes covered by each sector's checksum (sizeof of the chunk the game
-# stores there). Sectors 0 and 4 hold partially-sized tail chunks whose
-# exact sizes we don't need -- this tool never modifies them.
-POKEMON_STORAGE_SIZE = 4 + 14 * 30 * 80 + 14 * 9 + 14 + 2  # 0x83D0 (padded)
-SECTOR_CHECKSUM_SIZE = {}
-for _sid in (1, 2, 3):
-    SECTOR_CHECKSUM_SIZE[_sid] = SECTOR_DATA_SIZE
-for _sid in range(5, 13):
-    SECTOR_CHECKSUM_SIZE[_sid] = SECTOR_DATA_SIZE
-SECTOR_CHECKSUM_SIZE[13] = POKEMON_STORAGE_SIZE - 8 * SECTOR_DATA_SIZE  # 2000
+# Like CopySaveSlotData in src/save.c, verify the entire zero-padded
+# 3968-byte data region, including the final sector of each block.
+SAVE_VERSION = 5
 
 # ---- SaveBlock offsets (THIS hack; see module docstring) -------------------
 SB2_SENTINEL = 0x00          # 0xFF
@@ -78,15 +71,16 @@ SB2_TRAINER_ID = 0x0F        # u32 LE
 
 SB1_PARTY_COUNT = 0x23C
 SB1_PARTY = 0x240
-SB1_FLAGS = 0x13C8           # u8 flags[0x12C]
+SB1_FLAGS = 0x13D8
+SB1_FLAGS_SIZE = 0x138
 
 STORAGE_BOXES = 0x04         # 14 boxes x 30 slots x 80 bytes
 
 # ---- Flags -----------------------------------------------------------------
 FLAG_RECEIVED_BELDUM = 0x12A
 FLAG_HIDE_BELDUM_BALL = 0x3C8       # FLAG_HIDE_MOSSDEEP_CITY_STEVENS_HOUSE_BELDUM_POKEBALL
-FLAG_SYS_POKEMON_GET = 0x860
-FLAG_SYS_POKEDEX_GET = 0x861
+FLAG_SYS_POKEMON_GET = 0x8C0
+FLAG_SYS_POKEDEX_GET = 0x8C1
 
 # ---- Mon constants ---------------------------------------------------------
 SPECIES_NAMES = {398: "BELDUM", 118: "GOLDEEN", 415: "EGG"}
@@ -124,10 +118,8 @@ def decode_gba_text(raw):
     return "".join(out)
 
 
-def sector_checksum(data, size):
-    total = 0
-    for i in range(0, size, 4):
-        total += struct.unpack_from("<I", data, i)[0]
+def sector_checksum(data):
+    total = sum(struct.unpack("<%dI" % (SECTOR_DATA_SIZE // 4), data)) & 0xFFFFFFFF
     return ((total >> 16) + total) & 0xFFFF
 
 
@@ -221,12 +213,11 @@ class SaveFile:
             off = base + i * SECTOR_SIZE
             sid, chk = struct.unpack_from("<HH", self.raw, off + 0xFF4)
             sig, ctr = struct.unpack_from("<II", self.raw, off + 0xFF8)
-            if sig != SECTOR_SIGNATURE:
+            if (sig != SECTOR_SIGNATURE or sid >= NUM_SECTORS_PER_SLOT or sid in sectors
+                    or chk != sector_checksum(self.raw[off:off + SECTOR_DATA_SIZE])):
                 return None
             sectors[sid] = off
             counter = ctr
-        if sorted(sectors.keys()) != list(range(NUM_SECTORS_PER_SLOT)):
-            return None
         return {"sectors": sectors, "counter": counter}
 
     def pick_slot(self, forced):
@@ -238,7 +229,11 @@ class SaveFile:
         valid = {s: v for s, v in slots.items() if v is not None}
         if not valid:
             raise SystemExit("Neither save slot is valid -- is this an Emerald .sav?")
-        best = max(valid, key=lambda s: valid[s]["counter"])
+        # Match GetSaveValidStatus when the 32-bit counter wraps.
+        if len(valid) == 2 and {v["counter"] for v in valid.values()} == {0, 0xFFFFFFFF}:
+            best = min(valid, key=lambda s: valid[s]["counter"])
+        else:
+            best = max(valid, key=lambda s: valid[s]["counter"])
         return best, valid[best]
 
     def sector_data(self, slot_info, sid):
@@ -251,18 +246,6 @@ class SaveFile:
             out += self.sector_data(slot_info, sid)
         return out
 
-    def verify_sector_checksums(self, slot_info, sids):
-        for sid in sids:
-            size = SECTOR_CHECKSUM_SIZE[sid]
-            off = slot_info["sectors"][sid]
-            stored = struct.unpack_from("<H", self.raw, off + 0xFF6)[0]
-            calc = sector_checksum(self.raw[off:off + SECTOR_DATA_SIZE], size)
-            if stored != calc:
-                raise SystemExit(
-                    "Sector id %d checksum mismatch (stored %04X, calc %04X) -- "
-                    "layout assumptions do not hold for this save; refusing to touch it."
-                    % (sid, stored, calc))
-
     def writeback(self, slot_info, first, last, buf):
         changed = []
         for i, sid in enumerate(range(first, last + 1)):
@@ -270,8 +253,7 @@ class SaveFile:
             off = slot_info["sectors"][sid]
             if self.raw[off:off + len(chunk)] != chunk:
                 self.raw[off:off + len(chunk)] = chunk
-                new_chk = sector_checksum(self.raw[off:off + SECTOR_DATA_SIZE],
-                                          SECTOR_CHECKSUM_SIZE[sid])
+                new_chk = sector_checksum(self.raw[off:off + SECTOR_DATA_SIZE])
                 struct.pack_into("<H", self.raw, off + 0xFF6, new_chk)
                 changed.append(sid)
         return changed
@@ -316,6 +298,8 @@ def main():
     sb2 = sav.sector_data(slot_info, SECTOR_ID_SAVEBLOCK2)
     if sb2[SB2_SENTINEL] != 0xFF:
         raise SystemExit("SaveBlock2 sentinel byte is not 0xFF -- not a Veritas save?")
+    if struct.unpack_from("<H", sb2, 2)[0] != SAVE_VERSION:
+        raise SystemExit("This tool requires a Veritas v5 save. No changes written.")
     player = decode_gba_text(bytes(sb2[SB2_PLAYER_NAME:SB2_PLAYER_NAME + 8]))
     trainer_id = struct.unpack_from("<I", sb2, SB2_TRAINER_ID)[0]
     print("Slot %d (counter %d): player %s, IDNo %05d (full OT id %08X)"
@@ -323,7 +307,7 @@ def main():
 
     sb1 = sav.assemble(slot_info, SECTOR_ID_SAVEBLOCK1_START, SECTOR_ID_SAVEBLOCK1_END)
     storage = sav.assemble(slot_info, SECTOR_ID_PKMN_STORAGE_START, SECTOR_ID_PKMN_STORAGE_END)
-    flags_buf = sb1[SB1_FLAGS:SB1_FLAGS + 0x12C]
+    flags_buf = sb1[SB1_FLAGS:SB1_FLAGS + SB1_FLAGS_SIZE]
 
     # Layout sanity: these are set on any real save that reached Steven's house.
     if not (flag_get(flags_buf, FLAG_SYS_POKEMON_GET) and flag_get(flags_buf, FLAG_SYS_POKEDEX_GET)):
@@ -402,6 +386,8 @@ def main():
             # Delete PC ones by zeroing; party ones by compacting.
             party_dead = sorted([m.off for m, _ in hopeless if m.where[0] == "party"],
                                 reverse=True)
+            if len(party_dead) == party_count:
+                raise SystemExit("Removing every party member would leave an empty party. No changes written.")
             for m, _ in hopeless:
                 if m.where[0] == "box":
                     storage[m.off:m.off + 80] = bytes(80)
@@ -419,7 +405,7 @@ def main():
     if args.reset_beldum:
         flag_clear(flags_buf, FLAG_RECEIVED_BELDUM)
         flag_clear(flags_buf, FLAG_HIDE_BELDUM_BALL)
-        sb1[SB1_FLAGS:SB1_FLAGS + 0x12C] = flags_buf
+        sb1[SB1_FLAGS:SB1_FLAGS + SB1_FLAGS_SIZE] = flags_buf
         print("Cleared FLAG_RECEIVED_BELDUM and the ball hide flag -- the Pokeball "
               "in Steven's house is back.")
         dirty = True
@@ -430,20 +416,18 @@ def main():
                                        else " (scan only; use --repair / --reset-beldum)"))
         return
 
-    if args.repair or args.delete_bad_eggs or args.reset_beldum:
-        sb1[SB1_FLAGS:SB1_FLAGS + 0x12C] = flags_buf
-        # Verify the sectors we are about to rewrite still checksum cleanly
-        # under our size table before we touch anything.
-        sav.verify_sector_checksums(slot_info, list(range(1, 4)) + list(range(5, 14)))
-        changed = sav.writeback(slot_info, SECTOR_ID_SAVEBLOCK1_START,
-                                SECTOR_ID_SAVEBLOCK1_END, sb1)
-        changed += sav.writeback(slot_info, SECTOR_ID_PKMN_STORAGE_START,
-                                 SECTOR_ID_PKMN_STORAGE_END, storage)
-        bak = sav.save()
-        print("Wrote %s (sectors %s updated; backup at %s)"
-              % (sav.path, sorted(changed), bak))
-        print("If a repaired mon sits in the party, deposit + withdraw it once "
-              "to refresh its recalculated stats.")
+    changed = sav.writeback(slot_info, SECTOR_ID_SAVEBLOCK1_START,
+                            SECTOR_ID_SAVEBLOCK1_END, sb1)
+    changed += sav.writeback(slot_info, SECTOR_ID_PKMN_STORAGE_START,
+                             SECTOR_ID_PKMN_STORAGE_END, storage)
+    if not changed:
+        print("No changes written.")
+        return
+    bak = sav.save()
+    print("Wrote %s (sectors %s updated; backup at %s)"
+          % (sav.path, sorted(changed), bak))
+    print("If a repaired mon sits in the party, deposit + withdraw it once "
+          "to refresh its recalculated stats.")
 
 
 if __name__ == "__main__":
